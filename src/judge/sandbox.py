@@ -16,6 +16,16 @@ STATUS_TIMEOUT = "TIMEOUT"
 STATUS_MEMORY_EXCEEDED = "MEMORY_LIMIT_EXCEEDED"
 STATUS_RUNTIME_ERROR = "RUNTIME_ERROR"
 STATUS_SYSTEM_ERROR = "SYSTEM_ERROR"
+OUTPUT_CAP = 1*1024*1024
+
+
+@dataclass(frozen=True)
+class Limits:
+    time_limit: float = 2.0
+    memory_limit: str = "128m"
+    output_cap: int = OUTPUT_CAP
+
+DEFAULT_LIMITS = Limits()
 
 @dataclass
 class SandboxResult:
@@ -25,7 +35,30 @@ class SandboxResult:
     stderr: str
     execution_time: float
     timed_out: bool
+    output_truncated: bool
     cleanup_error: str | None = None
+
+def _read_capped(container, *, want_stdout: bool, cap: int = OUTPUT_CAP):
+    # Return (text, truncated). Reads at most cap+1 bytes.
+
+    stream = container.logs(
+        stdout = want_stdout,
+        stderr = not want_stdout,
+        stream = True,
+        follow = False
+    )
+
+    buf = bytearray()
+    try:
+        for chunk in stream:
+            buf += chunk[:cap+1 - len(buf)]
+            if len(buf) > cap:
+                break
+    finally:
+        stream.close()
+
+    truncated = len(buf) > cap
+    return bytes(buf[:cap]).decode("utf-8", errors="replace"), truncated
 
 def _is_wait_timeout(exc: BaseException) -> bool:
     seen: set[int] = set()
@@ -72,8 +105,7 @@ class SandboxRunner:
         self, 
         code: str, 
         stdin: str = "", 
-        timeout: float = 2.0, 
-        memory_limit: str = "128m"
+        limits = DEFAULT_LIMITS
         ) -> SandboxResult:
         """
         Executes untrusted Python code inside an isolated, hardened Docker container.
@@ -91,8 +123,8 @@ class SandboxRunner:
                 command=["python", "-c", code],
                 network_mode="none",
                 read_only=True,
-                mem_limit=memory_limit,
-                memswap_limit=memory_limit,
+                mem_limit=limits.memory_limit,
+                memswap_limit=limits.memory_limit,
                 pids_limit=64,
                 cap_drop=["ALL"],
                 security_opt=["no-new-privileges"],
@@ -115,7 +147,7 @@ class SandboxRunner:
             timed_out= False
             exit_code= -1
             try:
-                result = container.wait(timeout=timeout)
+                result = container.wait(timeout=limits.time_limit)
                 exit_code = result.get("StatusCode", -1)
             except (ReadTimeout, RequestException) as exc:
                 if not _is_wait_timeout(exc):
@@ -132,8 +164,9 @@ class SandboxRunner:
             execution_time = time.monotonic() - start_time
 
             # collect logs 
-            stdout = container.logs(stdout=True, stderr=False).decode("utf-8", errors="replace")
-            stderr = container.logs(stdout=False, stderr=True).decode("utf-8", errors="replace")
+            stdout, out_truncated = _read_capped(container, want_stdout=True, cap=limits.output_cap)
+            stderr, _ = _read_capped(container, want_stdout=False, cap=limits.output_cap)
+            
 
             # check status using correct uppercase constants
             if timed_out:
@@ -152,6 +185,7 @@ class SandboxRunner:
             stdout = ""
             stderr = str(exc)
             timed_out = False
+            out_truncated = False
 
         finally:
             _shutdown_write_and_close(stdin_sock)
@@ -170,5 +204,7 @@ class SandboxRunner:
             stderr=stderr,
             execution_time=round(execution_time, 4),
             timed_out=timed_out,
+            output_truncated=out_truncated,
             cleanup_error="; ".join(cleanup_errors) if cleanup_errors else None,
+            # oom_killed=oom
         )
