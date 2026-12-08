@@ -40,3 +40,7 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 88
 target-version = "py312"
+
+[tool.pyrefly]
+python-version = "3.12"
+search-path = ["src", ".", ".venv/lib/python3.12/site-packages"]
