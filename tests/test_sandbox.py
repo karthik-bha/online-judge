@@ -51,8 +51,8 @@ def test_sandbox_memory_limit():
     code = "a = ' ' * (200 * 1024 * 1024)"
     result = runner.run(code, limits=Limits(memory_limit="64m"))
 
-    assert result.status == STATUS_MEMORY_EXCEEDED or result.exit_code == 137
-    assert result.oom_killed is True
+    assert result.status == STATUS_MEMORY_EXCEEDED
+    assert result.exit_code == 137 or result.oom_killed is True
 
 def test_sandbox_stdin_sum():
     runner = SandboxRunner()
