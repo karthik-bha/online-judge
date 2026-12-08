@@ -40,7 +40,9 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 88
 target-version = "py312"
+extend-exclude = ["tests/fixtures/verdicts/syntax_error.py"]
 
 [tool.pyrefly]
 python-version = "3.12"
 search-path = ["src", ".", ".venv/lib/python3.12/site-packages"]
+project-excludes = ["tests/fixtures/verdicts/syntax_error.py"]
