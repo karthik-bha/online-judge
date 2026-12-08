@@ -1,6 +1,8 @@
 import time
+from typing import cast
 
 import docker
+from docker.models.containers import Container
 from requests.exceptions import ReadTimeout
 
 
@@ -12,17 +14,20 @@ def test_infinite_loop_timeout():
 
     print("Spawning container with infinite loop...")
     # create the container
-    container= client.containers.create(
-        image=image,
-        command=["python","-c", code],
-        network_mode="none",
-        read_only=True,
-        mem_limit="128m",
-        pids_limit=64,
-        cap_drop=["ALL"],
-        security_opt=["no-new-privileges"],
-        tmpfs={"/tmp":"rw,noexec,nosuid,size=64m"},
-        user="1000:1000"
+    container = cast(
+        Container,
+        client.containers.create(
+            image=image,
+            command=["python", "-c", code],
+            network_mode="none",
+            read_only=True,
+            mem_limit="128m",
+            pids_limit=64,
+            cap_drop=["ALL"],
+            security_opt=["no-new-privileges"],
+            tmpfs={"/tmp": "rw,noexec,nosuid,size=64m"},
+            user="1000:1000",
+        ),
     )
 
     # start the container and note it's id

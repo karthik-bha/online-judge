@@ -1,42 +1,27 @@
 import logging
 import socket
 import time
-from dataclasses import dataclass
+from typing import cast
 
 import docker
 from docker.errors import APIError, DockerException
+from docker.models.containers import Container
 from requests.exceptions import ReadTimeout, RequestException
 from urllib3.exceptions import ReadTimeoutError
 
+from .models import (
+    DEFAULT_LIMITS,
+    OUTPUT_CAP,
+    STATUS_MEMORY_EXCEEDED,
+    STATUS_RUNTIME_ERROR,
+    STATUS_SUCCESS,
+    STATUS_SYSTEM_ERROR,
+    STATUS_TIMEOUT,
+    Limits,
+    SandboxResult,
+)
+
 logger = logging.getLogger(__name__)
-
-# Status Constants
-STATUS_SUCCESS = "SUCCESS"
-STATUS_TIMEOUT = "TIMEOUT"
-STATUS_MEMORY_EXCEEDED = "MEMORY_LIMIT_EXCEEDED"
-STATUS_RUNTIME_ERROR = "RUNTIME_ERROR"
-STATUS_SYSTEM_ERROR = "SYSTEM_ERROR"
-OUTPUT_CAP = 1*1024*1024
-
-
-@dataclass(frozen=True)
-class Limits:
-    time_limit: float = 2.0
-    memory_limit: str = "128m"
-    output_cap: int = OUTPUT_CAP
-
-DEFAULT_LIMITS = Limits()
-
-@dataclass
-class SandboxResult:
-    status: str
-    exit_code: int
-    stdout: str
-    stderr: str
-    execution_time: float
-    timed_out: bool
-    output_truncated: bool
-    cleanup_error: str | None = None
 
 def _read_capped(container, *, want_stdout: bool, cap: int = OUTPUT_CAP):
     # Return (text, truncated). Reads at most cap+1 bytes.
@@ -105,32 +90,36 @@ class SandboxRunner:
         self, 
         code: str, 
         stdin: str = "", 
-        limits = DEFAULT_LIMITS
+        limits: Limits = DEFAULT_LIMITS
         ) -> SandboxResult:
         """
         Executes untrusted Python code inside an isolated, hardened Docker container.
         Enforces resource limits, read-only filesystems, network isolation, and hard timeout reaping.
         """
-        container= None
+        container: Container | None = None
         stdin_sock= None
         cleanup_errors: list[str] = []
+        oom = False
         start_time= time.monotonic()
 
         try:
             # create container with security flags
-            container = self.client.containers.create(
-                image=self.image,
-                command=["python", "-c", code],
-                network_mode="none",
-                read_only=True,
-                mem_limit=limits.memory_limit,
-                memswap_limit=limits.memory_limit,
-                pids_limit=64,
-                cap_drop=["ALL"],
-                security_opt=["no-new-privileges"],
-                tmpfs={"/tmp": "rw,noexec,nosuid,size=64m"},
-                user="1000:1000",
-                stdin_open=True,
+            container = cast(
+                Container,
+                self.client.containers.create(
+                    image=self.image,
+                    command=["python", "-c", code],
+                    network_mode="none",
+                    read_only=True,
+                    mem_limit=limits.memory_limit,
+                    memswap_limit=limits.memory_limit,
+                    pids_limit=64,
+                    cap_drop=["ALL"],
+                    security_opt=["no-new-privileges"],
+                    tmpfs={"/tmp": "rw,noexec,nosuid,size=64m"},
+                    user="1000:1000",
+                    stdin_open=True,
+                ),
             )
 
             stdin_sock= container.attach_socket(params={"stdin":1, "stream":1})
@@ -162,6 +151,9 @@ class SandboxRunner:
                 exit_code = -9
 
             execution_time = time.monotonic() - start_time
+            container.reload()
+            state = (container.attrs or {}).get("State", {})
+            oom = bool(state.get("OOMKilled", False))
 
             # collect logs 
             stdout, out_truncated = _read_capped(container, want_stdout=True, cap=limits.output_cap)
@@ -206,5 +198,5 @@ class SandboxRunner:
             timed_out=timed_out,
             output_truncated=out_truncated,
             cleanup_error="; ".join(cleanup_errors) if cleanup_errors else None,
-            # oom_killed=oom
+            oom_killed=oom
         )

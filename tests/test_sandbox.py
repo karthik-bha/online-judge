@@ -1,10 +1,12 @@
-from src.judge.sandbox import (
+from src.judge.models import (
     STATUS_MEMORY_EXCEEDED,
     STATUS_RUNTIME_ERROR,
     STATUS_SUCCESS,
     STATUS_SYSTEM_ERROR,
     STATUS_TIMEOUT,
     Limits,
+)
+from src.judge.sandbox import (
     SandboxRunner,
     _read_capped,
 )
@@ -50,6 +52,7 @@ def test_sandbox_memory_limit():
     result = runner.run(code, limits=Limits(memory_limit="64m"))
 
     assert result.status == STATUS_MEMORY_EXCEEDED or result.exit_code == 137
+    assert result.oom_killed is True
 
 def test_sandbox_stdin_sum():
     runner = SandboxRunner()
@@ -101,6 +104,7 @@ def test_missing_image_returns_system_error():
     assert result.output_truncated is False
     assert result.timed_out is False
     assert result.stderr != ""  # holds the Docker error message
+    assert result.oom_killed is False
 
 def test_under_cap():
     c = FakeContainer([b"hello"])
