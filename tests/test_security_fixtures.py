@@ -22,7 +22,7 @@ def test_security_filesystem_readonly():
     assert result.status == STATUS_RUNTIME_ERROR
     assert result.exit_code != 0
     assert result.cleanup_error is None
-    assert "Read-only file system" in result.stderr or "PermissionError" in result.stderr
+    assert "PermissionError" in result.stderr or "OSError" in result.stderr
 
 
 def test_security_network_isolated():
@@ -31,7 +31,7 @@ def test_security_network_isolated():
     assert result.status == STATUS_RUNTIME_ERROR
     assert result.exit_code != 0
     assert result.cleanup_error is None
-    assert "Network is unreachable" in result.stderr or "OSError" in result.stderr
+    assert "OSError" in result.stderr
 
 
 def test_security_fork_bomb_contained():
@@ -68,7 +68,7 @@ def test_security_tmpfs_exhaustion_contained():
     assert result.status == STATUS_RUNTIME_ERROR
     assert result.exit_code != 0
     assert result.cleanup_error is None
-    assert "No space left on device" in result.stderr or "OSError" in result.stderr
+    assert "OSError" in result.stderr
 
 
 def test_security_process_abuse_contained():
