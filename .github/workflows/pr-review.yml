@@ -1,0 +1,178 @@
+name: AI PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Collect PR diff
+        id: diff
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr diff "${{ github.event.pull_request.number }}" \
+            -R "${{ github.repository }}" \
+            > pr.diff || true
+
+          # Truncate very large diffs to stay within prompt limits
+          python3 - <<'EOF'
+          from pathlib import Path
+          diff = Path("pr.diff").read_text(errors="replace")
+          max_chars = 60000
+          if len(diff) > max_chars:
+              diff = diff[:max_chars] + "\n\n... [diff truncated at 60,000 chars] ..."
+          Path("pr_trimmed.diff").write_text(diff)
+          EOF
+
+      - name: Generate review with Gemini API
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODELS: ${{ vars.GEMINI_MODELS }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'EOF'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+          if not api_key:
+              print("::warning::GEMINI_API_KEY secret is not set; skipping AI PR review.")
+              raise SystemExit(0)
+
+          diff = Path("pr_trimmed.diff").read_text().strip()
+          if not diff:
+              Path("review.md").write_text("No diff content to review.")
+              raise SystemExit(0)
+
+          prompt = f"""You are an experienced code reviewer. Review this GitHub Pull Request concisely.
+
+          Title: {os.environ.get("PR_TITLE", "")}
+          Description:
+          {os.environ.get("PR_BODY", "")}
+
+          Focus on:
+          1. Bugs, logic errors, and edge cases
+          2. Security or secret-leak risks
+          3. Missing tests or error handling
+
+          Group findings into **Blockers**, **Suggestions**, and **Nits** with file paths and line numbers. If everything looks good, say so briefly.
+
+          Diff:
+          ```diff
+          {diff}
+          ```"""
+
+          payload = json.dumps({
+              "contents": [{"parts": [{"text": prompt}]}]
+          }).encode("utf-8")
+
+          def discover_flash_models(key: str) -> list[str]:
+              try:
+                  req = urllib.request.Request(
+                      f"https://generativelanguage.googleapis.com/v1beta/models?key={key}"
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      models_data = json.loads(resp.read().decode("utf-8")).get("models", [])
+                  candidates = [
+                      m["name"].removeprefix("models/")
+                      for m in models_data
+                      if "generateContent" in m.get("supportedGenerationMethods", [])
+                      and "flash" in m.get("name", "").lower()
+                  ]
+                  return sorted(candidates, reverse=True)[:3]
+              except Exception:
+                  return []
+
+          raw_models = os.environ.get("GEMINI_MODELS", "").strip()
+          models = [m.strip() for m in raw_models.split(",") if m.strip()] or [
+              "gemini-2.5-flash",
+              "gemini-2.5-flash-lite",
+          ]
+
+          retryable_codes = {429, 500, 502, 503, 504}
+          backoff_seconds = [5, 15, 30]
+
+          def try_models(model_list: list[str]):
+              last_err = None
+              for model in model_list:
+                  url = (
+                      f"https://generativelanguage.googleapis.com/v1beta/models/"
+                      f"{model}:generateContent?key={api_key}"
+                  )
+                  for attempt in range(len(backoff_seconds) + 1):
+                      req = urllib.request.Request(
+                          url,
+                          data=payload,
+                          headers={"Content-Type": "application/json"},
+                          method="POST",
+                      )
+                      try:
+                          with urllib.request.urlopen(req, timeout=60) as resp:
+                              return json.loads(resp.read().decode("utf-8")), None
+                      except urllib.error.HTTPError as e:
+                          last_err = f"{model}: HTTP {e.code} {e.reason}"
+                          if e.code not in retryable_codes or attempt == len(backoff_seconds):
+                              break
+                          time.sleep(backoff_seconds[attempt])
+                      except urllib.error.URLError as e:
+                          last_err = f"{model}: {e.reason}"
+                          if attempt == len(backoff_seconds):
+                              break
+                          time.sleep(backoff_seconds[attempt])
+              return None, last_err
+
+          data, last_error = try_models(models)
+          if data is None:
+              discovered = [m for m in discover_flash_models(api_key) if m not in models]
+              if discovered:
+                  data, last_error = try_models(discovered)
+
+          if data is None:
+              print(f"::warning::Gemini API unavailable after retries ({last_error}); skipping AI PR review.")
+              raise SystemExit(0)
+
+          candidates = data.get("candidates") or []
+          parts = (candidates[0].get("content") or {}).get("parts") or [] if candidates else []
+          text = "".join(p.get("text", "") for p in parts).strip()
+          if not text:
+              print("::warning::Gemini API returned an empty or blocked response; skipping AI PR review.")
+              raise SystemExit(0)
+
+          Path("review.md").write_text("<!-- ai-pr-review -->\n## Automated PR Review\n\n" + text)
+          EOF
+
+      - name: Post or update review comment
+        if: hashFiles('review.md') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          COMMENT_ID=$(gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
+            --paginate \
+            --jq '.[] | select(.body | contains("<!-- ai-pr-review -->")) | .id' | head -n 1)
+
+          if [ -n "$COMMENT_ID" ]; then
+            gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$COMMENT_ID" \
+              -F body=@review.md
+          else
+            gh pr comment "${{ github.event.pull_request.number }}" \
+              -R "${{ github.repository }}" \
+              --body-file review.md
+          fi
