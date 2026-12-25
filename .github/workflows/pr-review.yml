@@ -40,6 +40,7 @@ jobs:
       - name: Generate review with Gemini API
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODELS: ${{ vars.GEMINI_MODELS }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
@@ -83,54 +84,95 @@ jobs:
               "contents": [{"parts": [{"text": prompt}]}]
           }).encode("utf-8")
 
-          models = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+          def discover_flash_models(key: str) -> list[str]:
+              try:
+                  req = urllib.request.Request(
+                      f"https://generativelanguage.googleapis.com/v1beta/models?key={key}"
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      models_data = json.loads(resp.read().decode("utf-8")).get("models", [])
+                  candidates = [
+                      m["name"].removeprefix("models/")
+                      for m in models_data
+                      if "generateContent" in m.get("supportedGenerationMethods", [])
+                      and "flash" in m.get("name", "").lower()
+                  ]
+                  return sorted(candidates, reverse=True)[:3]
+              except Exception:
+                  return []
+
+          raw_models = os.environ.get("GEMINI_MODELS", "").strip()
+          models = [m.strip() for m in raw_models.split(",") if m.strip()] or [
+              "gemini-2.5-flash",
+              "gemini-2.5-flash-lite",
+          ]
+
           retryable_codes = {429, 500, 502, 503, 504}
           backoff_seconds = [5, 15, 30]
 
-          data = None
-          last_error = None
-          for model in models:
-              url = (
-                  f"https://generativelanguage.googleapis.com/v1beta/models/"
-                  f"{model}:generateContent?key={api_key}"
-              )
-              for attempt in range(len(backoff_seconds) + 1):
-                  req = urllib.request.Request(
-                      url,
-                      data=payload,
-                      headers={"Content-Type": "application/json"},
-                      method="POST",
+          def try_models(model_list: list[str]):
+              last_err = None
+              for model in model_list:
+                  url = (
+                      f"https://generativelanguage.googleapis.com/v1beta/models/"
+                      f"{model}:generateContent?key={api_key}"
                   )
-                  try:
-                      with urllib.request.urlopen(req, timeout=60) as resp:
-                          data = json.loads(resp.read().decode("utf-8"))
-                      break
-                  except urllib.error.HTTPError as e:
-                      last_error = f"{model}: HTTP {e.code} {e.reason}"
-                      if e.code not in retryable_codes or attempt == len(backoff_seconds):
-                          break
-                      time.sleep(backoff_seconds[attempt])
-                  except urllib.error.URLError as e:
-                      last_error = f"{model}: {e.reason}"
-                      if attempt == len(backoff_seconds):
-                          break
-                      time.sleep(backoff_seconds[attempt])
-              if data is not None:
-                  break
+                  for attempt in range(len(backoff_seconds) + 1):
+                      req = urllib.request.Request(
+                          url,
+                          data=payload,
+                          headers={"Content-Type": "application/json"},
+                          method="POST",
+                      )
+                      try:
+                          with urllib.request.urlopen(req, timeout=60) as resp:
+                              return json.loads(resp.read().decode("utf-8")), None
+                      except urllib.error.HTTPError as e:
+                          last_err = f"{model}: HTTP {e.code} {e.reason}"
+                          if e.code not in retryable_codes or attempt == len(backoff_seconds):
+                              break
+                          time.sleep(backoff_seconds[attempt])
+                      except urllib.error.URLError as e:
+                          last_err = f"{model}: {e.reason}"
+                          if attempt == len(backoff_seconds):
+                              break
+                          time.sleep(backoff_seconds[attempt])
+              return None, last_err
+
+          data, last_error = try_models(models)
+          if data is None:
+              discovered = [m for m in discover_flash_models(api_key) if m not in models]
+              if discovered:
+                  data, last_error = try_models(discovered)
 
           if data is None:
               print(f"::warning::Gemini API unavailable after retries ({last_error}); skipping AI PR review.")
               raise SystemExit(0)
 
-          text = data["candidates"][0]["content"]["parts"][0]["text"]
-          Path("review.md").write_text("## Automated PR Review\n\n" + text)
+          candidates = data.get("candidates") or []
+          parts = (candidates[0].get("content") or {}).get("parts") or [] if candidates else []
+          text = "".join(p.get("text", "") for p in parts).strip()
+          if not text:
+              print("::warning::Gemini API returned an empty or blocked response; skipping AI PR review.")
+              raise SystemExit(0)
+
+          Path("review.md").write_text("<!-- ai-pr-review -->\n## Automated PR Review\n\n" + text)
           EOF
 
-      - name: Post review comment
+      - name: Post or update review comment
         if: hashFiles('review.md') != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh pr comment "${{ github.event.pull_request.number }}" \
-            -R "${{ github.repository }}" \
-            --body-file review.md
+          COMMENT_ID=$(gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
+            --paginate \
+            --jq '.[] | select(.body | contains("<!-- ai-pr-review -->")) | .id' | head -n 1)
+
+          if [ -n "$COMMENT_ID" ]; then
+            gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$COMMENT_ID" \
+              -F body=@review.md
+          else
+            gh pr comment "${{ github.event.pull_request.number }}" \
+              -R "${{ github.repository }}" \
+              --body-file review.md
+          fi
