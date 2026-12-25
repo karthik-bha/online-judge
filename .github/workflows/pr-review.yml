@@ -46,6 +46,8 @@ jobs:
           python3 - <<'EOF'
           import json
           import os
+          import time
+          import urllib.error
           import urllib.request
           from pathlib import Path
 
@@ -81,18 +83,44 @@ jobs:
               "contents": [{"parts": [{"text": prompt}]}]
           }).encode("utf-8")
 
-          url = (
-              "https://generativelanguage.googleapis.com/v1beta/models/"
-              "gemini-2.5-flash:generateContent?key=" + api_key
-          )
-          req = urllib.request.Request(
-              url,
-              data=payload,
-              headers={"Content-Type": "application/json"},
-              method="POST",
-          )
-          with urllib.request.urlopen(req, timeout=60) as resp:
-              data = json.loads(resp.read().decode("utf-8"))
+          models = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+          retryable_codes = {429, 500, 502, 503, 504}
+          backoff_seconds = [5, 15, 30]
+
+          data = None
+          last_error = None
+          for model in models:
+              url = (
+                  f"https://generativelanguage.googleapis.com/v1beta/models/"
+                  f"{model}:generateContent?key={api_key}"
+              )
+              for attempt in range(len(backoff_seconds) + 1):
+                  req = urllib.request.Request(
+                      url,
+                      data=payload,
+                      headers={"Content-Type": "application/json"},
+                      method="POST",
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=60) as resp:
+                          data = json.loads(resp.read().decode("utf-8"))
+                      break
+                  except urllib.error.HTTPError as e:
+                      last_error = f"{model}: HTTP {e.code} {e.reason}"
+                      if e.code not in retryable_codes or attempt == len(backoff_seconds):
+                          break
+                      time.sleep(backoff_seconds[attempt])
+                  except urllib.error.URLError as e:
+                      last_error = f"{model}: {e.reason}"
+                      if attempt == len(backoff_seconds):
+                          break
+                      time.sleep(backoff_seconds[attempt])
+              if data is not None:
+                  break
+
+          if data is None:
+              print(f"::warning::Gemini API unavailable after retries ({last_error}); skipping AI PR review.")
+              raise SystemExit(0)
 
           text = data["candidates"][0]["content"]["parts"][0]["text"]
           Path("review.md").write_text("## Automated PR Review\n\n" + text)
