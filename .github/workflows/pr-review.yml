@@ -1,0 +1,108 @@
+name: AI PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Collect PR diff
+        id: diff
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr diff "${{ github.event.pull_request.number }}" \
+            -R "${{ github.repository }}" \
+            > pr.diff || true
+
+          # Truncate very large diffs to stay within prompt limits
+          python3 - <<'EOF'
+          from pathlib import Path
+          diff = Path("pr.diff").read_text(errors="replace")
+          max_chars = 60000
+          if len(diff) > max_chars:
+              diff = diff[:max_chars] + "\n\n... [diff truncated at 60,000 chars] ..."
+          Path("pr_trimmed.diff").write_text(diff)
+          EOF
+
+      - name: Generate review with Gemini API
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'EOF'
+          import json
+          import os
+          import urllib.request
+          from pathlib import Path
+
+          api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+          if not api_key:
+              print("::warning::GEMINI_API_KEY secret is not set; skipping AI PR review.")
+              raise SystemExit(0)
+
+          diff = Path("pr_trimmed.diff").read_text().strip()
+          if not diff:
+              Path("review.md").write_text("No diff content to review.")
+              raise SystemExit(0)
+
+          prompt = f"""You are an experienced code reviewer. Review this GitHub Pull Request concisely.
+
+          Title: {os.environ.get("PR_TITLE", "")}
+          Description:
+          {os.environ.get("PR_BODY", "")}
+
+          Focus on:
+          1. Bugs, logic errors, and edge cases
+          2. Security or secret-leak risks
+          3. Missing tests or error handling
+
+          Group findings into **Blockers**, **Suggestions**, and **Nits** with file paths and line numbers. If everything looks good, say so briefly.
+
+          Diff:
+          ```diff
+          {diff}
+          ```"""
+
+          payload = json.dumps({
+              "contents": [{"parts": [{"text": prompt}]}]
+          }).encode("utf-8")
+
+          url = (
+              "https://generativelanguage.googleapis.com/v1beta/models/"
+              "gemini-2.5-flash:generateContent?key=" + api_key
+          )
+          req = urllib.request.Request(
+              url,
+              data=payload,
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=60) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+
+          text = data["candidates"][0]["content"]["parts"][0]["text"]
+          Path("review.md").write_text("## Automated PR Review\n\n" + text)
+          EOF
+
+      - name: Post review comment
+        if: hashFiles('review.md') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr comment "${{ github.event.pull_request.number }}" \
+            -R "${{ github.repository }}" \
+            --body-file review.md
