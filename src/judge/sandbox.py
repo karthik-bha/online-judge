@@ -1,10 +1,11 @@
 import logging
 import socket
 import time
+from datetime import UTC, datetime
 from typing import cast
 
 import docker
-from docker.errors import APIError, DockerException
+from docker.errors import APIError, DockerException, NotFound
 from docker.models.containers import Container
 from requests.exceptions import ReadTimeout, RequestException
 from urllib3.exceptions import ReadTimeoutError
@@ -22,6 +23,30 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+JUDGE_CONTAINER_LABELS = {"app": "online-judge", "role": "sandbox"}
+JUDGE_CONTAINER_LABEL_FILTERS = ["app=online-judge", "role=sandbox"]
+
+
+def _parse_container_created_at(created_raw: object) -> datetime | None:
+    """Parse Docker's ISO-8601 Created timestamp (including nanosecond precision)."""
+    if not isinstance(created_raw, str) or not created_raw:
+        return None
+    ts = created_raw.strip()
+    if ts.endswith("Z"):
+        ts = ts[:-1] + "+00:00"
+    # Truncate fractional seconds to 6 digits if Docker provides nanoseconds.
+    if "." in ts:
+        head, tail = ts.split(".", 1)
+        frac = "".join(ch for ch in tail if ch.isdigit())[:6]
+        tz_start = next((i for i, ch in enumerate(tail) if ch in "+-"), len(tail))
+        tz = tail[tz_start:]
+        ts = f"{head}.{frac}{tz}" if frac else f"{head}{tz}"
+    try:
+        dt = datetime.fromisoformat(ts)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 def _read_capped(container, *, want_stdout: bool, cap: int = OUTPUT_CAP):
     # Return (text, truncated). Reads at most cap+1 bytes.
@@ -119,6 +144,7 @@ class SandboxRunner:
                     tmpfs={"/tmp": "rw,noexec,nosuid,size=64m"},
                     user="1000:1000",
                     stdin_open=True,
+                    labels=JUDGE_CONTAINER_LABELS,
                 ),
             )
 
@@ -184,6 +210,8 @@ class SandboxRunner:
             if container:
                 try:
                     container.remove(force=True)
+                except NotFound:
+                    logger.debug("Container %s already removed", container.short_id)
                 except APIError as rm_exc:
                     msg = f"Failed to remove container {container.short_id}: {rm_exc}"
                     logger.warning(msg)
@@ -200,3 +228,36 @@ class SandboxRunner:
             cleanup_error="; ".join(cleanup_errors) if cleanup_errors else None,
             oom_killed=oom
         )
+
+    def cleanup_stale_containers(self, max_age_seconds: float = 300.0) -> list[str]:
+        """Detect and force-remove stale judge containers older than max_age_seconds."""
+        removed: list[str] = []
+        now = datetime.now(UTC)
+        containers = cast(
+            list[Container],
+            self.client.containers.list(
+                all=True,
+                filters={"label": JUDGE_CONTAINER_LABEL_FILTERS},
+            ),
+        )
+        for container in containers:
+            if max_age_seconds > 0:
+                created_at = _parse_container_created_at(
+                    (container.attrs or {}).get("Created")
+                )
+                if created_at is not None:
+                    age = (now - created_at).total_seconds()
+                    if age < max_age_seconds:
+                        continue
+            try:
+                container.remove(force=True)
+                removed.append(container.short_id)
+            except NotFound:
+                logger.debug("Stale container %s already removed", container.short_id)
+            except APIError as exc:
+                logger.warning(
+                    "Failed to remove stale container %s: %s",
+                    container.short_id,
+                    exc,
+                )
+        return removed
