@@ -25,7 +25,9 @@ from .models import (
 logger = logging.getLogger(__name__)
 
 JUDGE_CONTAINER_LABELS = {"app": "online-judge", "role": "sandbox"}
-JUDGE_CONTAINER_LABEL_FILTERS = ["app=online-judge", "role=sandbox"]
+JUDGE_CONTAINER_LABEL_FILTERS = [
+    f"{k}={v}" for k, v in JUDGE_CONTAINER_LABELS.items()
+]
 
 
 def _parse_container_created_at(created_raw: object) -> datetime | None:
